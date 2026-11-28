@@ -14,6 +14,18 @@ export declare function cnbToken(): Promise<string | undefined>;
 export declare function cnbAvailable(): Promise<boolean>;
 /** 调 cnb CLI 工具（自动加 -v 输出原始 JSON），校验 status 后返回 data。 */
 export declare function cnbJson<T>(args: string[], timeoutMs?: number): Promise<T>;
+/**
+ * 解析 cnb CLI 的可调用入口。
+ *
+ * Windows 上 npm 全局的 cnb 是 .ps1/.cmd shim——execFile('cnb') 解析不到
+ * （Node 不做 PATHEXT 补全，且新版禁止无 shell spawn .cmd）。这里定位到
+ * shim 同层的 @cnbcool/cnb-cli 包，改用 `node <bin.js>` 直跑。
+ */
+interface CnbCmd {
+    file: string;
+    baseArgs: string[];
+}
+export declare function resolveCnb(): Promise<CnbCmd | null>;
 export declare function cnbUser(): Promise<string | null>;
 /** 工作区 remote 里指向 cnb.cool 的仓库 slug（当前仓库段的兜底目标）。 */
 export declare function detectWorkspaceRepo(): string | null;
@@ -60,4 +72,5 @@ export interface CnbBuild {
 }
 /** 流水线构建列表。当前 PAT 缺 repo-cnb-history 读权限时抛 403（面板降级提示）。 */
 export declare function fetchBuilds(repo: string): Promise<CnbBuild[]>;
+export {};
 //# sourceMappingURL=cnb.d.ts.map

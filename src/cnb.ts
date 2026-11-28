@@ -11,6 +11,8 @@
  */
 
 import { execFile, execFileSync } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 
 function run(cmd: string, args: string[], env?: NodeJS.ProcessEnv, timeoutMs = 20_000): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -51,7 +53,8 @@ export async function cnbToken(): Promise<string | undefined> {
 
 export async function cnbAvailable(): Promise<boolean> {
   try {
-    await run('cnb', ['--version'], undefined, 10_000);
+    const c = await resolveCnb();
+    await run(c.file, [...c.baseArgs, '--version'], undefined, 10_000);
     return true;
   } catch {
     return false;
@@ -62,7 +65,9 @@ export async function cnbAvailable(): Promise<boolean> {
 export async function cnbJson<T>(args: string[], timeoutMs = 20_000): Promise<T> {
   const token = await cnbToken();
   const env = token ? { ...process.env, CNB_TOKEN: token } : process.env;
-  const out = await run('cnb', [...args, '-v'], env, timeoutMs);
+  const c = await resolveCnb();
+  if (!c) throw new Error('cnb CLI not found');
+  const out = await run(c.file, [...c.baseArgs, ...args, '-v'], env, timeoutMs);
   const j = JSON.parse(stripBom(out)) as {
     status?: number;
     data?: T | { errcode?: unknown; errmsg?: unknown };
@@ -81,6 +86,59 @@ export async function cnbJson<T>(args: string[], timeoutMs = 20_000): Promise<T>
 }
 
 let userCache: { username: string; at: number } | null = null;
+
+/**
+ * 解析 cnb CLI 的可调用入口。
+ *
+ * Windows 上 npm 全局的 cnb 是 .ps1/.cmd shim——execFile('cnb') 解析不到
+ * （Node 不做 PATHEXT 补全，且新版禁止无 shell spawn .cmd）。这里定位到
+ * shim 同层的 @cnbcool/cnb-cli 包，改用 `node <bin.js>` 直跑。
+ */
+interface CnbCmd {
+  file: string;
+  baseArgs: string[];
+}
+
+let cmdCache: CnbCmd | null | undefined;
+
+export async function resolveCnb(): Promise<CnbCmd | null> {
+  if (cmdCache !== undefined) return cmdCache;
+
+  let shimDir: string | null = null;
+  try {
+    const out = await run('where.exe', ['cnb'], undefined, 10_000);
+    const first = out.trim().split('\n')[0]?.trim();
+    if (first) shimDir = dirname(first);
+  } catch {
+    // where 失败继续走常见路径猜测
+  }
+
+  const pkgDirs: string[] = [];
+  if (shimDir) pkgDirs.push(join(shimDir, 'node_modules', '@cnbcool', 'cnb-cli'));
+  pkgDirs.push(join(dirname(process.execPath), 'node_modules', '@cnbcool', 'cnb-cli'));
+
+  for (const pkgDir of pkgDirs) {
+    try {
+      if (!existsSync(join(pkgDir, 'package.json'))) continue;
+      const pkg = JSON.parse(readFileSync(join(pkgDir, 'package.json'), 'utf8')) as {
+        bin?: string | Record<string, string>;
+      };
+      const bin = typeof pkg.bin === 'string' ? pkg.bin : pkg.bin?.cnb;
+      if (typeof bin !== 'string' || bin === '') continue;
+      const js = join(pkgDir, bin);
+      if (existsSync(js)) {
+        cmdCache = { file: process.execPath, baseArgs: [js] };
+        return cmdCache;
+      }
+    } catch {
+      // 试下一个候选
+    }
+  }
+
+  // 回退：非 Windows 或 PATH 上是真实可执行文件的情况
+  cmdCache = { file: 'cnb', baseArgs: [] };
+  return cmdCache;
+}
 
 export async function cnbUser(): Promise<string | null> {
   if (userCache && Date.now() - userCache.at < 600_000) return userCache.username;
