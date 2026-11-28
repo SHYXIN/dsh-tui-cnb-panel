@@ -32,15 +32,21 @@ function bucketLetter(pull: CnbPull, username: string | null): { glyph: string; 
 
 const RANK: Record<string, number> = { assigned: 0, reviewed: 1, created: 2, other: 3 };
 
-function buildAllRows(snap: Snapshot): Row[] {
+function buildAllRows(snap: Snapshot, filterText: string): Row[] {
+  const ft = filterText.trim().toLowerCase();
+  const match = (s: string) => ft === '' || s.toLowerCase().includes(ft);
   const rows: Row[] = [];
   const sorted = [...snap.pulls].sort((x, y) => {
     const bx = bucketLetter(x, snap.username).reason;
     const by = bucketLetter(y, snap.username).reason;
     return (RANK[bx] ?? 9) - (RANK[by] ?? 9) || (x.updatedAt < y.updatedAt ? 1 : -1);
   });
-  for (const p of sorted) rows.push({ url: p.url, kind: 'mr', pull: p });
-  for (const i of snap.issues) rows.push({ url: i.url, kind: 'issue', issue: i });
+  for (const p of sorted) {
+    if (match(`${p.repo} ${p.title}`)) rows.push({ url: p.url, kind: 'mr', pull: p });
+  }
+  for (const i of snap.issues) {
+    if (match(`${i.repo} ${i.title}`)) rows.push({ url: i.url, kind: 'issue', issue: i });
+  }
   for (const b of snap.builds) rows.push({ url: null, kind: 'build', build: b });
   return rows;
 }
@@ -85,7 +91,14 @@ export function createPanel(deps: PanelDeps) {
     const snap: Snapshot = React.useSyncExternalStore(
       store.subscribe, store.getSnapshot, store.getSnapshot,
     );
-    const rows: Row[] = React.useMemo(() => buildAllRows(snap), [snap]);
+    // Filter mode (`f`): keystrokes edit a live substring filter over the
+    // MR/Issue rows. Esc clears and exits; re-entering restores the last word.
+    const [filter, setFilter] = React.useState({ open: false, text: '' });
+    const lastFilterRef = React.useRef('');
+    const filterRef = React.useRef(filter);
+    filterRef.current = filter;
+    const ftext = filter.text.trim().toLowerCase();
+    const rows: Row[] = React.useMemo(() => buildAllRows(snap, ftext), [snap, ftext]);
 
     const height = Number(props.height) || 20;
     const width = Number(props.width) || 40;
@@ -157,13 +170,10 @@ export function createPanel(deps: PanelDeps) {
       sectionRows.reduce((n, r) => n + (isNewRow(r) ? 1 : 0), 0);
 
     const buildTarget = snap.buildRepo;
-    const showGuide = !buildTarget && !snap.loading;
-    const headerLines = (mrRows.length > 0 || allEmpty ? 1 : 0)
-      + (issueRows.length > 0 ? 1 : 0)
-      + (buildRows.length > 0 || (buildTarget && !fold.build) ? 1 : 0)
-      + (hasRepoData ? 1 : 0)
-      + (showGuide && !hasRepoData ? 1 : 0)
-      + (allEmpty ? 1 : 0);
+    const filterNoMatch = ftext !== '' && mrRows.length === 0 && issueRows.length === 0;
+
+    // 段标题常驻：四个段头固定渲染（空段在标题内标 (空)），预算固定可预期。
+    const headerLines = 4 + (ftext !== '' || filter.open ? 1 : 0);
     const listBudget = Math.max(0, capacity - headerLines);
 
     const startRefs = React.useRef({ mr: 0, issue: 0, build: 0, repo: 0 });
@@ -214,6 +224,42 @@ export function createPanel(deps: PanelDeps) {
       if (typeof host.onKey !== 'function') return undefined;
       return host.onKey((event: any) => {
         const key = event.key ?? {};
+        // Filter mode consumes editing keys but keeps up/down/Enter working.
+        if (filterRef.current.open) {
+          if (key.upArrow) {
+            event.preventDefault();
+            setSel((s: number) => Math.max(0, s - 1));
+            return;
+          }
+          if (key.downArrow) {
+            event.preventDefault();
+            setSel((s: number) => Math.min(Math.max(0, rowsRef.current.length - 1), s + 1));
+            return;
+          }
+          if (key.return) {
+            event.preventDefault();
+            const row = rowsRef.current[selRef.current];
+            if (row?.url) deps.openUrl(row.url);
+            return;
+          }
+          if (key.backspace) {
+            event.preventDefault();
+            setFilter((f: any) => ({ ...f, text: f.text.slice(0, -1) }));
+            return;
+          }
+          if (key.escape || event.input === 'escape') {
+            event.preventDefault();
+            lastFilterRef.current = filterRef.current.text;
+            setFilter({ open: false, text: '' });
+            return;
+          }
+          const ch = event.input;
+          if (typeof ch === 'string' && ch.length === 1 && !key.ctrl && !key.meta) {
+            event.preventDefault();
+            setFilter((f: any) => ({ ...f, text: f.text + ch }));
+          }
+          return;
+        }
         if (key.upArrow) {
           event.preventDefault();
           setSel((s: number) => Math.max(0, s - 1));
@@ -225,6 +271,11 @@ export function createPanel(deps: PanelDeps) {
           return;
         }
         // ←→ 不接管：宿主用左右键做胶囊 tab 切换；折叠走数字键 1-4 与 a。
+        if (event.input === 'f' || event.input === 'F') {
+          event.preventDefault();
+          setFilter({ open: true, text: lastFilterRef.current });
+          return;
+        }
         if (event.input === 'a' || event.input === 'A') {
           event.preventDefault();
           const f = store.getSnapshot().fold;
@@ -305,6 +356,16 @@ export function createPanel(deps: PanelDeps) {
         : h(Text, { dimColor: true }, updated || ' 按 R 更新'),
     ], 'header', { width }));
 
+    // Filter indicator
+    if (ftext !== '' || filter.open) {
+      children.push(line([
+        h(Text, { color: SEM.filter, bold: true }, [
+          h(Text, { key: 'w', color: SEM.filter, bold: true }, '⌕ "' + filter.text + (filter.open ? '▏' : '') + '"'),
+        ]),
+        h(Text, { dimColor: true }, filter.open ? ' 输入即过滤 · Esc 清空退出' : '（f 编辑 · Esc 清空）'),
+      ], 'filter-line', { width }));
+    }
+
     if (snap.error) {
       children.push(line(
         [h(Text, { color: SEM.error, wrap: 'truncate-end' }, `✗ ${snap.error}`)],
@@ -315,18 +376,30 @@ export function createPanel(deps: PanelDeps) {
     if (mrRows.length > 0 || allEmpty) {
       const folded = fold.mr;
       const mrNew = newCountOf(mrRows);
+      const empty = mrRows.length === 0;
       children.push(sectionHead('mr', folded, [
         h(Text, { bold: true }, `${folded ? '▶' : '▼'} MR ${mrRows.length}`),
         ...(mrNew > 0 ? [h(Text, { key: 'new', color: SEM.isNew }, ` (+${mrNew})`)] : []),
         ...(folded ? [] : [h(Text, { key: 'range', dimColor: true }, rangeHint(mrRows.length, mrWin.from, mrWin.from + showOf.mr, showOf.mr))]),
+        ...(empty ? [h(Text, { key: 'empty', dimColor: true }, ' （空）')] : []),
       ]));
-      if (allEmpty) {
-        children.push(line(
-          [h(Text, { dimColor: true, wrap: 'truncate-end' }, snap.loading ? '…' : '空 — 没有与你相关的 open MR 或 Issue')],
-          'inbox-empty', { width },
-        ));
-      }
       if (!folded) {
+        if (filterNoMatch) {
+          children.push(line(
+            [h(Text, { dimColor: true, wrap: 'truncate-end' }, `无匹配 "${filter.text}" · Esc 清空`)],
+            'filter-empty', { width },
+          ));
+        } else if (empty && !allEmpty) {
+          children.push(line(
+            [h(Text, { dimColor: true, wrap: 'truncate-end' }, snap.loading ? '…' : '没有与你相关的 open MR')],
+            'mr-empty', { width },
+          ));
+        } else if (empty && allEmpty) {
+          children.push(line(
+            [h(Text, { dimColor: true, wrap: 'truncate-end' }, snap.loading ? '…' : '空 — 没有与你相关的 open MR 或 Issue')],
+            'inbox-empty', { width },
+          ));
+        }
         for (let i = 0; i < mrWin.rows.length; i++) {
           const row = mrWin.rows[i];
           const p = row.pull!;
@@ -349,13 +422,15 @@ export function createPanel(deps: PanelDeps) {
       }
     }
 
-    if (issueRows.length > 0) {
+    if (issueRows.length > 0 || (allEmpty && !filterNoMatch)) {
       const folded = fold.issue;
       const issueNew = newCountOf(issueRows);
+      const empty = issueRows.length === 0;
       children.push(sectionHead('issue', folded, [
         h(Text, { bold: true }, `${folded ? '▶' : '▼'} Issue ${issueRows.length}`),
         ...(issueNew > 0 ? [h(Text, { key: 'new', color: SEM.isNew }, ` (+${issueNew})`)] : []),
         ...(folded ? [] : [h(Text, { key: 'range', dimColor: true }, rangeHint(issueRows.length, issueWin.from, issueWin.from + showOf.issue, showOf.issue))]),
+        ...(empty ? [h(Text, { key: 'empty', dimColor: true }, ' （空）')] : []),
       ]));
       if (!folded) {
         const base = mrRows.length;
@@ -378,7 +453,7 @@ export function createPanel(deps: PanelDeps) {
       }
     }
 
-    if (buildRows.length > 0 || (fold.build && buildTarget)) {
+    if (true) {
       const folded = fold.build;
       const buildNew = newCountOf(buildRows);
       children.push(sectionHead('build', folded, [
@@ -418,7 +493,7 @@ export function createPanel(deps: PanelDeps) {
       ));
     }
 
-    if (hasRepoData) {
+    if (true) {
       const folded = fold.repo;
       const repoNew = newCountOf(repoRows);
       children.push(sectionHead('repo', folded, [
@@ -445,7 +520,7 @@ export function createPanel(deps: PanelDeps) {
 
     if (showFooter) {
       children.push(line(
-        [h(Text, { dimColor: true, wrap: 'truncate-end' }, focused ? '1-4 折叠 · a 全收 · ↑↓/滚轮 · Enter 打开 · R 更新' : 'Ctrl+B 聚焦后可用键盘 · R 更新')],
+        [h(Text, { dimColor: true, wrap: 'truncate-end' }, focused ? '1-4 折叠 · a 全收 · f 过滤 · ↑↓/滚轮 · Enter · R 更新' : 'Ctrl+B 聚焦后可用键盘 · R 更新')],
         'footer', { width },
       ));
     }
