@@ -54,6 +54,7 @@ export async function cnbToken(): Promise<string | undefined> {
 export async function cnbAvailable(): Promise<boolean> {
   try {
     const c = await resolveCnb();
+    if (!c) return false;
     await run(c.file, [...c.baseArgs, '--version'], undefined, 10_000);
     return true;
   } catch {
